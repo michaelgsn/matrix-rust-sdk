@@ -538,6 +538,7 @@ impl PinnedEventCache {
         // /relations. Resort to sorting using chronological ordering (oldest ->
         // newest).
         loaded_events.sort_by_key(|item| {
+            warn!("Sorting {:?}", item.event_id());
             item.raw()
                 .deserialize()
                 .map(|e| e.origin_server_ts())
