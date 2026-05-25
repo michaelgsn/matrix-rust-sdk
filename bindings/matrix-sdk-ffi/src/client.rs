@@ -284,6 +284,66 @@ impl From<matrix_sdk::encryption::DuplicateOneTimeKeyErrorMessage>
     }
 }
 
+// -----------------------------------------------------------------------------
+// native-calls M4 (GSN fork) — Olm-wrapped to-device send + receive
+// -----------------------------------------------------------------------------
+//
+// See `docs/native-calls-m4-forks.md` in the gsnapp repository for the
+// rationale: the consumer needs to distribute per-participant LiveKit media
+// keys for MSC4143 calls via Olm-encrypted to-device messages, then receive
+// the same events on remote devices. The upstream SDK exposes the necessary
+// primitive (`Encryption::encrypt_and_send_raw_to_device`, behind the
+// `experimental-send-custom-to-device` feature transitively enabled here via
+// `experimental-widgets`), and `Client::add_event_handler` already delivers
+// auto-decrypted to-device events to handler closures. We add only the FFI
+// surface to make both available to Kotlin/Swift consumers.
+
+/// A single (user, device) recipient for an Olm-encrypted to-device send.
+#[derive(Clone, uniffi::Record)]
+pub struct ToDeviceRecipient {
+    /// Matrix user id of the recipient (e.g. `@alice:server.example.org`).
+    pub user_id: String,
+    /// Opaque device id of the recipient.
+    pub device_id: String,
+}
+
+/// A (user, device) target that did not receive a to-device payload.
+///
+/// A device can fail for two reasons:
+///
+/// 1. The 1-to-1 Olm session for the device was withheld by the SDK (e.g.
+///    the device is blacklisted, unverified under a strict
+///    `CollectStrategy`, or its one-time-keys could not be claimed).
+/// 2. The HTTP send for the chunk that contained the device errored. The
+///    SDK batches up to 250 devices per `PUT /sendToDevice` request, so a
+///    single 5xx may report every device in the chunk as failed even
+///    though some may have actually been delivered. Callers should retry
+///    on failure rather than assuming the device permanently rejected.
+#[derive(Clone, uniffi::Record)]
+pub struct ToDeviceFailure {
+    pub user_id: String,
+    pub device_id: String,
+}
+
+/// Listener for incoming to-device events delivered to this client.
+///
+/// Incoming Olm-wrapped (`m.room.encrypted`) to-device events are
+/// auto-decrypted by the SDK's sync loop before reaching this listener;
+/// the `raw_json` passed in is therefore the cleartext event payload.
+///
+/// The listener is invoked on the SDK's tokio runtime; implementations
+/// should not block.
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait ToDeviceEventListener: SyncOutsideWasm + SendOutsideWasm {
+    /// Called once per matching to-device event.
+    ///
+    /// * `event_type` — value of the event's `type` field (e.g.
+    ///   `io.element.call.encryption_keys`).
+    /// * `sender` — value of the event's `sender` field (Matrix user id).
+    /// * `raw_json` — full event payload as a JSON string.
+    fn on_event(&self, event_type: String, sender: String, raw_json: String);
+}
+
 /// A listener for changes of room account data events.
 #[matrix_sdk_ffi_macros::export(callback_interface)]
 pub trait RoomAccountDataListener: SyncOutsideWasm + SendOutsideWasm {
@@ -814,6 +874,161 @@ impl Client {
                         error!("error when listening to key upload errors: {err}");
                     }
                 }
+            }
+        })))
+    }
+
+    // -------------------------------------------------------------------------
+    // native-calls M4 (GSN fork) — Olm-wrapped to-device send + receive
+    // -------------------------------------------------------------------------
+    //
+    // See `docs/native-calls-m4-forks.md` in the gsnapp repository, and the
+    // type-definition block above where the supporting `ToDeviceRecipient`,
+    // `ToDeviceFailure`, and `ToDeviceEventListener` items are declared.
+
+    /// Olm-encrypt and send a to-device event to one or more (user, device)
+    /// targets.
+    ///
+    /// The plaintext `content_json` is wrapped in an `m.room.encrypted`
+    /// envelope per recipient device. One-time-keys are claimed
+    /// automatically for any recipient that does not already have an Olm
+    /// session.
+    ///
+    /// Returns the list of recipients that failed to receive the payload.
+    /// An empty vec means full success. See [`ToDeviceFailure`] for the
+    /// granularity caveats around HTTP-level errors.
+    pub async fn encrypt_and_send_raw_to_device(
+        &self,
+        recipients: Vec<ToDeviceRecipient>,
+        event_type: String,
+        content_json: String,
+    ) -> Result<Vec<ToDeviceFailure>, ClientError> {
+        use matrix_sdk::ruma::{
+            DeviceId, UserId,
+            events::AnyToDeviceEventContent,
+            serde::Raw,
+        };
+        use matrix_sdk_base::crypto::CollectStrategy;
+
+        let enc = self.inner.encryption();
+
+        // Resolve each (user_id, device_id) string pair into a `Device`
+        // via the SDK's crypto store. Fail loudly on bad ids or unknown
+        // devices — the caller (an FFI consumer) almost certainly has a
+        // logic bug if it hits either.
+        let mut devices = Vec::with_capacity(recipients.len());
+        for r in &recipients {
+            let user_id = UserId::parse(&r.user_id).map_err(|e| ClientError::Generic {
+                msg: format!("bad user_id `{}`: {e}", r.user_id),
+                details: None,
+            })?;
+            let device_id: &DeviceId = r.device_id.as_str().into();
+            let device = enc.get_device(&user_id, device_id).await.map_err(|e| {
+                ClientError::Generic {
+                    msg: format!("get_device({}:{}) failed: {e}", r.user_id, r.device_id),
+                    details: None,
+                }
+            })?;
+            let Some(device) = device else {
+                return Err(ClientError::Generic {
+                    msg: format!("unknown device {}:{}", r.user_id, r.device_id),
+                    details: None,
+                });
+            };
+            devices.push(device);
+        }
+
+        let raw: Raw<AnyToDeviceEventContent> =
+            Raw::from_json_string(content_json).map_err(|e| ClientError::Generic {
+                msg: format!("bad content_json: {e}"),
+                details: None,
+            })?;
+
+        let failures = enc
+            .encrypt_and_send_raw_to_device(
+                devices.iter().collect(),
+                &event_type,
+                raw,
+                CollectStrategy::AllDevices,
+            )
+            .await?;
+
+        Ok(failures
+            .into_iter()
+            .map(|(u, d)| ToDeviceFailure {
+                user_id: u.to_string(),
+                device_id: d.to_string(),
+            })
+            .collect())
+    }
+
+    /// Subscribe to incoming to-device events delivered to this client.
+    ///
+    /// Each matching event invokes [`ToDeviceEventListener::on_event`]
+    /// with the event type, the sender's Matrix user id, and the full
+    /// event JSON. Olm-wrapped events are auto-decrypted by the SDK's
+    /// sync loop before they reach the listener.
+    ///
+    /// Pass `event_type_filter` to limit delivery to a single event type
+    /// (e.g. `"io.element.call.encryption_keys"`); pass `None` to receive
+    /// every to-device event.
+    ///
+    /// Drop the returned [`TaskHandle`] to stop the subscription — the
+    /// underlying event handler is removed via [`EventHandlerDropGuard`]
+    /// when the forwarder task aborts.
+    pub fn subscribe_to_device_events(
+        &self,
+        event_type_filter: Option<String>,
+        listener: Box<dyn ToDeviceEventListener>,
+    ) -> Arc<TaskHandle> {
+        use matrix_sdk::ruma::{events::AnyToDeviceEvent, serde::Raw};
+        use tokio::sync::mpsc::unbounded_channel;
+
+        // Bounded-but-unbounded-in-size mpsc: we never want to drop events
+        // (the keys riding on them are critical) but we don't want to
+        // backpressure the SDK sync loop either. The listener callback is
+        // expected to return quickly.
+        let (tx, mut rx) = unbounded_channel::<(String, String, String)>();
+        let filter = event_type_filter;
+        let sdk_client = self.inner.clone();
+
+        let handle = sdk_client.add_event_handler(move |raw: Raw<AnyToDeviceEvent>| {
+            let tx = tx.clone();
+            let filter = filter.clone();
+            async move {
+                let event_type = raw
+                    .get_field::<String>("type")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if let Some(want) = filter.as_ref() {
+                    if &event_type != want {
+                        return;
+                    }
+                }
+                let sender = raw
+                    .get_field::<String>("sender")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let raw_json = raw.json().get().to_owned();
+                // Channel send only fails if the receiver has been dropped,
+                // which happens iff the spawned task below has terminated —
+                // in which case the subscription is over anyway, and silent
+                // discard is correct.
+                let _ = tx.send((event_type, sender, raw_json));
+            }
+        });
+        let drop_guard = sdk_client.event_handler_drop_guard(handle);
+
+        Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            // Hold the drop guard for the duration of the task; when the
+            // TaskHandle is dropped (consumer cancels), this future is
+            // aborted and the drop_guard falls out of scope, unregistering
+            // the handler from the SDK client.
+            let _guard = drop_guard;
+            while let Some((event_type, sender, raw_json)) = rx.recv().await {
+                listener.on_event(event_type, sender, raw_json);
             }
         })))
     }

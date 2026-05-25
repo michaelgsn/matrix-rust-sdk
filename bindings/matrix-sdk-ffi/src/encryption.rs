@@ -761,6 +761,58 @@ impl Encryption {
             })
         }
     }
+
+    // -------------------------------------------------------------------------
+    // native-calls M4 (GSN fork)
+    // -------------------------------------------------------------------------
+    //
+    // Optional megolm-key export, exposed for future use by the call
+    // encryption layer (e.g. deriving a fallback group key if per-
+    // participant key distribution ever needs to bootstrap from a
+    // pre-existing megolm session). Trivial passthrough — see
+    // `docs/native-calls-m4-forks.md` for context.
+
+    /// Export the inbound megolm session keys for this account to an
+    /// encrypted file at `path`.
+    ///
+    /// The exported file is the standard Matrix key-export format
+    /// (passphrase-encrypted JSON). When `room_id` is `Some`, only keys
+    /// for that room are exported; when `None`, every room's keys are
+    /// exported.
+    pub async fn export_room_keys(
+        &self,
+        path: String,
+        passphrase: String,
+        room_id: Option<String>,
+    ) -> Result<(), ClientError> {
+        use std::path::PathBuf;
+
+        let filter_room: Option<matrix_sdk::ruma::OwnedRoomId> = match room_id {
+            Some(ref r) => Some(
+                matrix_sdk::ruma::RoomId::parse(r)
+                    .map_err(|e| ClientError::Generic {
+                        msg: format!("bad room_id `{r}`: {e}"),
+                        details: None,
+                    })?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+
+        self.inner
+            .export_room_keys(PathBuf::from(path), &passphrase, |session| {
+                // Compare via `.as_str()` to sidestep the multiple-impls
+                // ambiguity around `RoomId == OwnedRoomId` / `AsRef<T>` —
+                // string equality is unambiguous and identical semantics
+                // for opaque room ids.
+                filter_room
+                    .as_ref()
+                    .map_or(true, |rid| session.room_id().as_str() == rid.as_str())
+            })
+            .await
+            .map_err(ClientError::from_err)?;
+        Ok(())
+    }
 }
 
 /// The E2EE identity of a user.
